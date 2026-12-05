@@ -19,30 +19,136 @@ Lighthouse explores how a data-driven maintenance system can:
 - Retrieve previous engineer findings and repair outcomes to support investigations.
 - Generate evidence-based maintenance explanations without relying on an LLM to calculate analytical metrics.
 
-## Architecture
+## System architecture
+
+The architecture separates **data ingestion and validation**, **deterministic analytics**, **governed evidence retrieval**, and **LLM orchestration**. The model interprets results; it is not responsible for calculating metrics or deciding tenant permissions.
+
+```mermaid
+flowchart TB
+    subgraph ING["01 · Ingestion & data contracts"]
+        direction TB
+        SRC["Synthetic IoT telemetry<br/>Asset metadata · Service history"] --> CONTRACT["PyArrow data contracts<br/>Required fields · Types · Nullability"]
+        CONTRACT -->|Valid records| BR[("Bronze · Parquet<br/>Telemetry · Metadata · Service history")]
+        CONTRACT -->|Invalid input| REJECT["Reject write · Raise validation error"]
+    end
+
+    subgraph ANA["02 · Deterministic analytics"]
+        direction TB
+        PIPE["Python batch orchestration<br/>Customer iteration · Execution logging"]
+        PIPE --> DQ["DuckDB · Data-quality rules<br/>Missing readings · Flatlines"]
+        PIPE --> DRIFT["DuckDB · Statistical detection<br/>Active-state baseline · Rolling deviation"]
+        DQ --> SILVER[("Silver · Parquet<br/>Data-quality detections")]
+        DRIFT --> SCORES[("Gold · Parquet<br/>Drift scores")]
+        SILVER --> MERGE["Event consolidation<br/>Deduplicate overlapping windows"]
+        SCORES --> MERGE
+        MERGE --> EVENTS[("Gold · Parquet<br/>Anomaly event register")]
+    end
+
+    subgraph AI["03 · Governed retrieval & AI orchestration"]
+        direction TB
+        SCOPE["Application-supplied customer scope<br/>Fixed demo tenant"] --> TOOLS
+        AGENT["Tool-calling agent · Ollama / Llama 3.1<br/>Bounded loop · Tool allowlist · Evidence prompt"] <-->|Tool calls and evidence| TOOLS["Read-only Python tools<br/>Parameterised SQL · Tenant predicates · Row limits"]
+    end
+
+    subgraph UX["04 · Application"]
+        direction TB
+        UI["Streamlit dashboard & Copilot<br/>Asset selection · Charts · Investigation Q&A"]
+    end
+
+    subgraph QA["Cross-cutting · Quality & evaluation"]
+        direction TB
+        SCHEMA["Schema unit tests"]
+        METRICS["Event-level evaluation<br/>Precision · Recall · Detection delay"]
+        LLMTEST["LLM integration checks<br/>Numerical evidence · Record IDs · Tenant isolation"]
+    end
+
+    BR --> PIPE
+    BR -->|Service history| TOOLS
+    EVENTS -->|Anomaly evidence| TOOLS
+    UI <-->|Question and narrative| AGENT
+    BR -->|Telemetry and metadata| UI
+    SCORES -->|Computed metrics| UI
+    EVENTS -->|Detected events| UI
+    CONTRACT -.-> SCHEMA
+    EVENTS -.-> METRICS
+    TOOLS -.-> LLMTEST
+    AGENT -.-> LLMTEST
+
+    classDef source fill:#64748b,color:#fff,stroke:#475569
+    classDef contract fill:#0f766e,color:#fff,stroke:#115e59
+    classDef bronze fill:#92400e,color:#fff,stroke:#78350f
+    classDef silver fill:#475569,color:#fff,stroke:#334155
+    classDef gold fill:#a16207,color:#fff,stroke:#854d0e
+    classDef compute fill:#1d4ed8,color:#fff,stroke:#1e40af
+    classDef ai fill:#6d28d9,color:#fff,stroke:#5b21b6
+    classDef guard fill:#0f766e,color:#fff,stroke:#115e59
+    classDef app fill:#0369a1,color:#fff,stroke:#075985
+    classDef eval fill:#166534,color:#fff,stroke:#14532d
+    classDef reject fill:#991b1b,color:#fff,stroke:#7f1d1d
+    class SRC source
+    class CONTRACT contract
+    class BR bronze
+    class SILVER silver
+    class SCORES,EVENTS gold
+    class PIPE,DQ,DRIFT,MERGE compute
+    class AGENT ai
+    class SCOPE,TOOLS guard
+    class UI app
+    class SCHEMA,METRICS,LLMTEST eval
+    class REJECT reject
+```
+
+Solid arrows show application and data flows; dotted arrows show the components exercised by evaluation. The diagram describes the current **local batch prototype**, not a deployed streaming platform. Invalid input is rejected through schema validation; no dead-letter queue or automatic recovery is implemented.
+
+The data pipeline follows a lightweight medallion-inspired pattern: Bronze stores validated source data, Silver stores data-quality detections rather than a fully conformed telemetry layer, and Gold stores statistical scores and consolidated events.
+
+### AI guardrails and trust boundaries
+
+The application supplies the customer identity to a tool factory. The LLM can select a permitted tool and provide an asset identifier, but it cannot select the customer scope or submit arbitrary SQL.
 
 ```mermaid
 flowchart TD
-    A[Simulated equipment telemetry] --> B[Bronze: validated raw Parquet data]
-    M[Customer, asset and sensor metadata] --> B
-    H[Synthetic engineer service records] --> B
-    B --> C[Python orchestration and DuckDB SQL]
-    C --> D[Silver: gaps and flatline detections]
-    C --> E[Gold: drift scores]
-    D --> F[Gold: consolidated anomaly events]
-    E --> F
-    F --> G[Customer-scoped read-only tools]
-    B --> G
-    G <--> I[LLM investigation agent]
-    I --> J[Streamlit dashboard and Copilot]
-    B --> J
-    E --> J
-    F --> J
-    F --> K[Event-level evaluation]
-    I --> L[LLM evaluation]
+    Q["User question · Untrusted input"] --> A["LLM proposes tool call"]
+    A --> W{"Tool name in allowlist?"}
+    W -->|No| DENY["Return tool-not-available result"]
+    W -->|Yes| TOOL["Predefined read-only tool<br/>Asset ID argument"]
+    CTX["Application context<br/>Fixed customer C001"] --> TOOL
+    TOOL --> SQL["Fixed SQL statement<br/>Bind customer ID and asset ID"]
+    SQL --> DATA[("Customer-scoped evidence<br/>Anomalies · Sensor health · Service records")]
+    DATA --> MSG["ToolMessage · JSON evidence"]
+    MSG --> A
+    A -->|No further tool calls| CHECK{"Any tool response received?"}
+    CHECK -->|Yes| REPORT["Investigation narrative<br/>Evidence prompt · No output validator yet"]
+    CHECK -->|No| FALLBACK["Insufficient evidence fallback"]
+    A -.->|Six iteration limit| LIMIT["Investigation limit response"]
+
+    classDef guard fill:#0f766e,color:#fff,stroke:#115e59
+    classDef model fill:#6d28d9,color:#fff,stroke:#5b21b6
+    classDef data fill:#a16207,color:#fff,stroke:#854d0e
+    classDef stop fill:#991b1b,color:#fff,stroke:#7f1d1d
+    class CTX,W,TOOL,SQL,CHECK guard
+    class A,REPORT model
+    class DATA data
+    class DENY,FALLBACK,LIMIT stop
 ```
 
-The pipeline follows a lightweight medallion-inspired structure. Bronze stores validated raw data and metadata, Silver contains data-quality detection results, and Gold stores analytical scores and consolidated events. This local implementation is intended to demonstrate the processing pattern, not reproduce a managed lakehouse platform.
+The tool-response check is deliberately basic: the presence of a `ToolMessage` does not establish successful retrieval, sufficient evidence or factual correctness. System-prompt rules are behavioural guidance, not a guaranteed prompt-injection defence. The application currently uses a fixed demo tenant rather than an authenticated identity.
+
+### Engineering controls: implementation vs production hardening
+
+| Engineering concern | Implemented in the prototype | Production hardening |
+| --- | --- | --- |
+| **Data contracts** | Explicit PyArrow schemas, expected-column checks, non-null checks and safe type conversion at write time | Schema versioning, evolution policy, quarantine and replay |
+| **Data quality** | Timestamp-gap detection, exact temperature flatlines, minimum daily sample counts and consecutive-day rolling windows | Late and out-of-order data, duplicate handling, offline sensors, completeness SLAs |
+| **Orchestration** | Reusable Python pipeline, per-customer processing, UTC session and execution/row-count logs | Scheduled or streaming execution, retries, checkpoints and atomic publication |
+| **Identity and access** | Composite customer/asset/sensor keys; customer scope captured in tool factory; parameterised SQL filters | Authentication, authorisation, storage-level isolation, globally unique asset IDs and ownership history |
+| **Agent safety** | Fixed read-only tool set, allowlisted dispatch, bounded six-iteration loop, capped result sets | Mandatory tool sequence where appropriate, total call/time budgets, input validation and adversarial testing |
+| **Grounded reporting** | SQL-calculated evidence, retrieved callout records and system instructions against unsupported diagnosis | Typed response contract, citation verification, numerical validation and safe fallback on missing evidence |
+| **Evaluation** | Schema tests, event-level precision/recall/delay and partial deterministic LLM integration checks | Independent historical holdout data, regression datasets, tool trajectory assertions and CI evaluation gates |
+| **Observability** | Pipeline logging and printed tool names/arguments during local investigations | Structured traces, redacted logs, latency/error metrics, alerting and model version tracking |
+| **Reliability** | Repeatable synthetic data generation and full batch recomputation | Incremental idempotent processing, recovery, deployment automation and service-level objectives |
+
+These controls are intentionally proportionate to a portfolio prototype. The right-hand column is a roadmap, not a claim of implemented functionality.
 
 ## Key features
 
@@ -72,7 +178,7 @@ The register distinguishes between sensor-health events and potential equipment-
 
 ### 4. AI-assisted investigation
 
-A local Llama 3.1 8B model, served through Ollama, uses LangChain tool calling to retrieve evidence through three predefined, read-only tools:
+A local Llama 3.1 8B model, served through Ollama, uses a bounded Python orchestration loop and LangChain tool calling to retrieve evidence through three predefined, read-only tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -82,7 +188,7 @@ A local Llama 3.1 8B model, served through Ollama, uses LangChain tool calling t
 
 The LLM is used as an interpretation and reporting layer. Numerical evidence is calculated in SQL before retrieval. Historical service records help identify possible explanations, but they do not establish the cause of a new warning.
 
-The agent uses an allowlisted tool set, parameterised SQL, application-supplied customer scope and a bounded tool-calling loop. The system prompt instructs the model not to invent measurements or treat historical findings as confirmed diagnoses. These controls reduce risk but do not guarantee factual output.
+The agent uses an allowlisted tool set, parameterised SQL, application-supplied customer scope and a bounded tool-calling loop. The tools query fixed Parquet paths and expose no write operation or free-form SQL interface. The system prompt instructs the model not to invent measurements or treat historical findings as confirmed diagnoses. These controls reduce risk but do not guarantee factual output.
 
 ### 5. Interactive dashboard
 
@@ -111,11 +217,14 @@ lighthouse-kitchen-copilot/
 │   ├── inject_faults.py
 │   └── generate_service_history.py
 ├── sql/                         # Reusable SQL analytics and retrieval
+│   ├── __init__.py
 │   ├── check_gaps.py
 │   ├── check_flatlines.py
 │   ├── check_drift.py
 │   └── service_history.py
 ├── tests/                       # Schema tests and live LLM evaluation
+│   ├── test_schema.py
+│   └── evaluate_llm.py
 ├── data/                        # Generated locally; not committed
 │   ├── bronze/
 │   ├── silver/
